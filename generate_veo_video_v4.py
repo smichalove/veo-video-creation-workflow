@@ -1,6 +1,8 @@
-"""Generates video scenes using Google's Veo model via the Google Gen AI SDK (Vertex AI).
-Version 3: Supports reference images, and specifying storyboard and cast files.
-Supports 'generate_audio=False' to save costs.
+"""Generates video scenes using Google's Veo 3.1 model via the Google Gen AI SDK (Vertex AI).
+Version 4.1: Causally Lexically Steered external prompt templates (zero embedded prompts),
+dual prompt-steerer support (Vertex AI Gemini 4 Neon or local Ollama Gemma 4), configurable
+GA Veo 3.1 model tiers ('veo-3.1-fast-generate-001', 'veo-3.1-generate-001', 'veo-3.1-lite-generate-001'),
+reference image conditioning, and 'generate_audio=False' cost optimization.
 
 Setup:
 1. Install required packages: `pip install -r requirements.txt`
@@ -28,14 +30,38 @@ from google.genai import types
 import requests
 from urllib.parse import urlparse
 import google.auth
-# --- Configuration ---
-# VEO_MODEL_NAME = "veo-3.1-generate-preview" # <--- THIS IS THE EXPENSIVE ONE ($$$)
-VEO_MODEL_NAME = "veo-3.1-fast-generate-preview" # <--- USE THIS ONE ($)
-# --- Configuration Update ---
-# VEO_MODEL_NAME = "veo-3.1-fast-generate-preview" # Keep this as is ($)
-GEMINI_MODEL_NAME = "gemini-2.5-flash"      # Updated to a valid model
-PROJECT_ID = os.environ.get("GOOGLE_CLOUD_PROJECT")
+
+# Force UTF-8 encoding for standard streams to prevent UnicodeEncodeError on Windows consoles
+if sys.platform.startswith("win"):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+# --- Configuration (Vertex AI GA Model IDs) ---
+# Veo 3.1 GA tiers: 'veo-3.1-fast-generate-001' ($), 'veo-3.1-generate-001' ($$$), 'veo-3.1-lite-generate-001'
+VEO_MODEL_NAME = os.environ.get("VEO_MODEL_NAME", "veo-3.1-fast-generate-001")
+GEMINI_MODEL_NAME = os.environ.get("GEMINI_MODEL_NAME", "gemini-4-neon")
+PROMPT_PROVIDER = os.environ.get("PROMPT_PROVIDER", "gemini")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:26b")
+FILENAME_PREFIX = os.environ.get("PROJECT_PREFIX", os.environ.get("FILENAME_PREFIX", "FMP"))
+def _resolve_default_gcp_project():
+    """Resolves GOOGLE_CLOUD_PROJECT from environment or gcloud ADC default."""
+    env_proj = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    if env_proj:
+        return env_proj
+    try:
+        _, adc_proj = google.auth.default()
+        return adc_proj
+    except Exception:
+        return None
+
+
+PROJECT_ID = _resolve_default_gcp_project()
 LOCATION = os.environ.get("GOOGLE_CLOUD_LOCATION", "us-central1")
+# Gemini 4 frontier models ('gemini-4-neon', 'gemini-4-hydrogen') are served via Vertex AI 'global' endpoint,
+# whereas Veo 3.1 video generation ('veo-3.1-fast-generate-001') runs on regional 'us-central1'.
+GEMINI_LOCATION = os.environ.get("GEMINI_LOCATION", "global")
 
 # !!! YOUR BUCKET URI !!!
 GCS_BUCKET_URI = os.environ.get("GCS_BUCKET_URI")
@@ -102,10 +128,12 @@ def load_cast(filename=CAST_FILE):
         if not line or line.startswith("#"):
             continue
         
-        # Expecting format KEY: Description
+        # Expecting format KEY: Description (or {KEY}: Description)
         parts = line.split(":", 1)
         if len(parts) == 2:
             key = parts[0].strip()
+            if key.startswith("{") and key.endswith("}"):
+                key = key[1:-1].strip()
             value = parts[1].strip()
             char_data = {"description": value, "image_paths": []}
 
@@ -163,32 +191,43 @@ def load_storyboard(filename=STORYBOARD_FILE, characters={}):
         print(f"❌ Error loading storyboard file: {e}")
         return []
 
+    current_cast_file = None
     for line in lines:
         line = line.strip()
-        if not line: continue
-        
+        if not line:
+            continue
+
         if line.startswith("#"):
             if current_group:
                 groups.append(current_group)
                 current_group = []
-        elif line.startswith("-"):
-            raw_line = line[1:].strip()
-            
-            # Extract ALL [IMAGE: path] tags from the line
+            current_cast_file = None
+        elif line.lower().startswith("negative_prompt:"):
+            if current_group:
+                current_group[-1]["negative_prompt"] = line.split(":", 1)[1].strip()
+        elif line.lower().startswith(("cast_file:", "cast:")):
+            current_cast_file = line.split(":", 1)[1].strip()
+        else:
+            raw_line = line[1:].strip() if line.startswith("-") else line
+
+            # Extract ALL [IMAGE: path] tags from the line (ignoring {PENDING_...} placeholders)
             image_paths = []
             image_matches = re.findall(r'\[IMAGE:\s*(.*?)\]', raw_line, re.IGNORECASE)
             if image_matches:
                 for match_text in image_matches:
                     path = match_text.strip().strip('"').strip("'")
-                    image_paths.append(path)
+                    if path and not (path.startswith("{") and path.endswith("}")) and "PENDING" not in path.upper():
+                        image_paths.append(path)
                 # Remove ALL image tags from the prompt text
                 raw_line = re.sub(r'\[IMAGE:\s*(.*?)\]', '', raw_line, flags=re.IGNORECASE).strip()
 
-            prompt = raw_line 
+            prompt = raw_line
             current_group.append({
-                "prompt": prompt, 
+                "prompt": prompt,
                 "images": image_paths, # Store as a list
-                "raw_line": raw_line
+                "raw_line": raw_line,
+                "negative_prompt": None,
+                "cast_file": current_cast_file,
             })
     
     if current_group:
@@ -219,192 +258,291 @@ def create_prompt_slug(prompt: str) -> str:
     slug = "_".join(words[:3])
     return slug
 
-def improve_prompt_with_gemini(prompt: str, story_context: str, cast_context: str) -> str:
-    """
-    Uses the Gemini 2.0 Flash Experimental model to dynamically improve a scene prompt.
-    
-    This function intercepts the base prompt before it is sent to Veo 3.1. It provides 
-    the full story context and the cast definitions to the Gemini model, instructing 
-    it to enhance the cinematic, lighting, and textural descriptors of the prompt 
-    while strictly preserving narrative actions and constraints (e.g., 'NO GLASSES').
-    
+def _build_character_backref(char_key: str, full_description: str) -> str:
+    """Builds a definite anaphoric reference for accidental 2nd+ `{CHARACTER_DESC}` mentions.
+
+    Prevents Veo from instantiating duplicate cloned characters when an upstream LLM emits
+    the same `{CHARACTER_DESC}` token multiple times in a single scene prompt.
+
     Args:
-        prompt (str): The raw base prompt for the individual scene to be improved.
-        story_context (str): The full text of the story/script to provide narrative context.
-        cast_context (str): The full text of the cast definitions to provide character context.
-        
+        char_key (str): Character placeholder key (e.g., 'CELIA_DESC').
+        full_description (str): Full physical character description from `cast.md`.
+
     Returns:
-        str: The improved, cinematic prompt. If the API call fails, it falls back to 
-             returning the original, unmodified prompt.
+        str: Concise definite noun phrase referring back to the already-introduced entity.
     """
-    print("    - Improving prompt with Gemini Predictive Model...")
-    
-    try:
-        # Initialize the Vertex AI Gemini client
-        client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
-        
-        # Load the system instruction from configuration file
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        possible_paths = [
-            os.path.join(base_dir, "gemini_prompt_config.txt"),
-            os.path.join(base_dir, "it came and went", "gemini_prompt_config.txt"),
-            os.path.join(os.getcwd(), "gemini_prompt_config.txt")
+    named_match = re.search(
+        r"(?:character\s+study\s+of|portrait\s+of)\s+([A-Z][A-Za-z.\s'-]{1,40}?)(?:,|\.|;|\s+in\s+(?:his|her|their)\b)",
+        full_description,
+    )
+    if named_match:
+        return named_match.group(1).strip()
+
+    lead_clause = re.split(r"[,.]", full_description, maxsplit=1)[0].strip()
+    lead_clause = re.sub(r"^(?:A|An)\s+cinematic\s+character\s+study\s+of\s+", "the same ", lead_clause, flags=re.IGNORECASE)
+    lead_clause = re.sub(r"^(?:A|An)\s+", "the same ", lead_clause, flags=re.IGNORECASE)
+    if lead_clause:
+        return lead_clause
+    clean_name = char_key.replace("_DESC", "").replace("_", " ").split("-")[0].strip().title()
+    return f"the same {clean_name}"
+
+
+def expand_character_placeholders_once(prompt: str, cast_descriptions: dict) -> str:
+    """Expands the first `{KEY}` occurrence to its full cast study and deduplicates 2nd+ occurrences.
+
+    Also strips any accidental Markdown backticks placed around `{KEY}` by the upstream LLM.
+
+    Args:
+        prompt (str): Rewritten prompt containing `{KEY}` placeholders.
+        cast_descriptions (dict): Mapping of `char_key -> description_str` (or `char_key -> {'description': ...}`).
+
+    Returns:
+        str: Final Veo prompt with zero duplicate indefinite character instantiations.
+    """
+    expanded = prompt
+    for char_key, raw_val in cast_descriptions.items():
+        desc = raw_val["description"] if isinstance(raw_val, dict) else str(raw_val)
+        placeholder = f"{{{char_key}}}"
+        # Strip optional markdown backticks around `{KEY}` (e.g., `` `{LEAH_DESC}` ``)
+        expanded = re.sub(rf"`+\s*{re.escape(placeholder)}\s*`+", placeholder, expanded)
+        if placeholder in expanded:
+            expanded = expanded.replace(placeholder, desc, 1)
+            if placeholder in expanded:
+                backref = _build_character_backref(char_key, desc)
+                expanded = expanded.replace(placeholder, backref)
+    return expanded
+
+
+def _load_external_prompt_template(filename: str, env_var: str) -> str:
+    """Loads an external .txt prompt template dynamically at runtime (zero embedded fallbacks).
+
+    Args:
+        filename (str): External template filename (e.g., 'gemini_prompt_config.txt').
+        env_var (str): Optional environment variable override for custom template paths.
+
+    Returns:
+        str: Stripped UTF-8 prompt template string loaded fresh from disk.
+
+    Raises:
+        FileNotFoundError: If the external .txt template is missing across all candidate paths.
+    """
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = []
+    env_override = os.environ.get(env_var)
+    if env_override:
+        candidates.append(env_override)
+    candidates.extend(
+        [
+            os.path.join(os.getcwd(), filename),
+            os.path.join(base_dir, filename),
         ]
-        
-        system_instruction = None
-        for config_path in possible_paths:
-            if os.path.exists(config_path):
-                with open(config_path, "r", encoding="utf-8") as f:
-                    system_instruction = f.read().strip()
-                print(f"    - ✅ Loaded Gemini system prompt from: {config_path}")
-                break
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            content = "".join(_load_text_file_robustly(candidate)).strip()
+            if content:
+                return content
+    raise FileNotFoundError(
+        f"Required external prompt file '{filename}' not found (checked: {candidates}). "
+        f"Embedded prompt fallbacks are disabled."
+    )
 
-        if not system_instruction:
-            print(f"    - ⚠️ Gemini configuration file not found at any expected location. Using fallback system instruction.")
-            system_instruction = """You are an expert cinematic prompt engineer for a text-to-video AI model (Veo).
-Your job is to take a scene description, the overall story context, and the cast descriptions, and rewrite the prompt to be highly visual, cinematic, and optimized for Veo.
 
-CRITICAL INSTRUCTIONS:
-1. Preserve all placeholders like {CHARACTER_KEY} or {LEAH_DESC} exactly as they are in the input. 
-2. Use the character information provided in the [CHARACTER: {KEY} - Description] blocks to inform the visual details of the scene (e.g. wardrobe, hair, facial features).
-3. Ensure every character mentioned in the input prompt is represented in your output.
-4. Maintain all specific constraints (like 'NO GLASSES' or specific wardrobe).
-5. Do not add new actions or change the narrative. 
-6. Enhance the visual descriptors (lighting, camera angle, mood, film stock, textures).
-7. Respond ONLY with the improved prompt. Do not include any explanations or conversational text."""
+def improve_prompt_with_gemini(
+    prompt: str,
+    story_context: str,
+    cast_context: dict,
+    provider: str = PROMPT_PROVIDER,
+    gemini_model: str = GEMINI_MODEL_NAME,
+    ollama_url: str = OLLAMA_URL,
+    ollama_model: str = OLLAMA_MODEL,
+) -> str:
+    """Expands a raw storyboard beat into an ungraded 4K 8s raw camera-plate prompt.
 
-        # --- PRE-SUBSTITUTION STRATEGY ---
-        # We inject the character descriptions directly into the prompt to ensure Gemini sees them.
-        # However, we keep the placeholders so Gemini can "write around" them.
-        for char_key, char_description in cast_context.items():
-            placeholder = f"{{{char_key}}}"
-            if placeholder in prompt:
-                # We replace "{KEY}" with "[CHARACTER: {KEY} - Description]"
-                injected_desc = f"[CHARACTER: {placeholder} - {char_description}]"
-                prompt = prompt.replace(placeholder, injected_desc)
+    Loads external system ('gemini_prompt_config.txt') and user
+    ('gemini_user_prompt_template.txt') prompt templates dynamically on every call
+    with zero embedded prompt strings, routing either to Vertex AI Gemini
+    (default: 'gemini-4-neon') or a local Ollama endpoint (default: 'gemma4:26b').
 
-        # Combine the user's specific context and the prompt to be rewritten
-        user_message = f"""Here is the overall story context for narrative continuity:
----
-{story_context}
----
+    Args:
+        prompt (str): Raw storyboard beat containing `{CHARACTER_DESC}` tokens.
+        story_context (str): Full storyboard narrative context.
+        cast_context (dict): Mapping of character placeholder keys to physical descriptions.
+        provider (str): Prompt-steering backend ('gemini' or 'ollama').
+        gemini_model (str): Vertex AI Gemini GA model ID.
+        ollama_url (str): Base URL for local Ollama server.
+        ollama_model (str): Model tag on local Ollama server.
 
-Please improve this specific scene prompt for Veo. 
-The character descriptions are already injected in [CHARACTER: {{KEY}} - Description] blocks within the prompt.
-Use them for visual details but PRESERVE the {{KEY}} placeholders exactly in your final output.
+    Returns:
+        str: Rewritten Veo raw-plate prompt preserving `{CHARACTER_DESC}` tokens.
 
-SCENE TO IMPROVE:
-{prompt}"""
+    Raises:
+        FileNotFoundError: If required external `.txt` prompt templates are missing.
+    """
+    system_instruction = _load_external_prompt_template(
+        "gemini_prompt_config.txt", "VEO_SYSTEM_PROMPT_FILE"
+    )
+    user_template = _load_external_prompt_template(
+        "gemini_user_prompt_template.txt", "VEO_USER_PROMPT_FILE"
+    )
 
-        # print("\n" + "~"*80)
-        # print("🧠 ACTIVE GEMINI SYSTEM INSTRUCTION (From Config File):")
-        # print("~"*80)
-        # print(system_instruction)
-        
-        # print("\n" + "~"*80)
-        # print("📥 SENDING SCENE & CAST CONTEXT TO GEMINI:")
-        # print("~"*80)
-        # print(user_message)
-        # print("~"*80 + "\n")
+    cast_blocks = []
+    injected_prompt = prompt
+    for char_key, char_description in cast_context.items():
+        placeholder = f"{{{char_key}}}"
+        cast_blocks.append(f"[CHARACTER: {placeholder} - {char_description}]")
+        if placeholder in injected_prompt:
+            injected_desc = f"[CHARACTER: {placeholder} - {char_description}]"
+            injected_prompt = injected_prompt.replace(placeholder, injected_desc)
 
-        # Execute the model request with a retry loop to handle 429 Resource Exhausted limits
+    user_message = (
+        user_template
+        .replace("<<STORY_CONTEXT>>", story_context)
+        .replace("<<CAST_CONTEXT>>", "\n".join(cast_blocks))
+        .replace("<<SCENE_PROMPT>>", injected_prompt)
+    )
+
+    if provider.lower() == "ollama":
+        print(f"    - Improving prompt via Local Ollama ('{ollama_model}' @ {ollama_url})...")
+        try:
+            chat_url = f"{ollama_url.rstrip('/')}/api/chat"
+            resp = requests.post(
+                chat_url,
+                json={
+                    "model": ollama_model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": user_message},
+                    ],
+                    "stream": False,
+                    "think": False,
+                    "options": {"temperature": 0.7, "repeat_penalty": 1.15},
+                },
+                timeout=180,
+            )
+            resp.raise_for_status()
+            improved_prompt = str(resp.json().get("message", {}).get("content", "")).strip()
+            improved_prompt = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", improved_prompt).strip().strip('"')
+            if improved_prompt:
+                print(f"    - ✨ Improved Prompt: {improved_prompt[:100]}...")
+                return improved_prompt
+        except Exception as e:
+            print(f"    - ⚠️ Local Ollama prompt improvement failed: {e}. Falling back to original prompt.")
+            return prompt
+
+    print(f"    - Improving prompt with Vertex AI Gemini ('{gemini_model}' @ location='{GEMINI_LOCATION}')...")
+    try:
+        client = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
         for attempt in range(4):
             try:
                 response = client.models.generate_content(
-                    model=GEMINI_MODEL_NAME, 
+                    model=gemini_model,
                     contents=user_message,
                     config={
-                        'temperature': 0.7,
-                        'system_instruction': system_instruction
-                    }
+                        "temperature": 0.7,
+                        "system_instruction": system_instruction,
+                    },
                 )
-                
                 improved_prompt = str(response.text).strip()
-                
-                # print("\n" + "~"*80)
-                # print("✨ GEMINI RETURNED (IMPROVED PROMPT):")
-                # print("~"*80)
-                # print(improved_prompt)
-                # print("~"*80 + "\n")
-                print(f"    - ✨ Improved Prompt: {improved_prompt[:100]}...") # Just print a snippet
-                
+                improved_prompt = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", improved_prompt).strip().strip('"')
+                print(f"    - ✨ Improved Prompt: {improved_prompt[:100]}...")
                 return improved_prompt
-                
             except Exception as e:
                 err_str = str(e)
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     print(f"    - ⏳ Gemini rate limit reached (Attempt {attempt+1}/4). Retrying in 10 seconds...")
                     time.sleep(10)
                 else:
-                    # If it's a different error, break the retry loop and fall through to the outer exception
                     raise e
-                    
-        # If we exit the loop, all retries failed.
-        print(f"    - ⚠️ Prompt improvement failed after multiple retries due to rate limits. Falling back to original prompt.")
+
+        print("    - ⚠️ Prompt improvement failed after retries due to rate limits. Falling back to original prompt.")
         return prompt
-        
     except Exception as e:
-        # Graceful fallback: Use the original prompt if Gemini fails for any other non-rate-limit reason
         print(f"    - ⚠️ Prompt improvement failed: {e}. Falling back to original prompt.")
         return prompt
 
-def generate_scene_filename(storyboard_line: str, scene_index: int, characters: dict) -> str:
-    """Generates a structured, Resolve-friendly filename using an AI model.
 
-    This function sends the raw storyboard line to a Gemini model to classify
-    the scene and generate a filename in the format 'FMP_XXX_ACTION_CAST.mp4'.
-    It includes robustness fixes to ensure the output is a valid filename.
+def generate_scene_filename(
+    storyboard_line: str,
+    scene_index: int,
+    characters: dict,
+    prefix: str = FILENAME_PREFIX,
+    provider: str = PROMPT_PROVIDER,
+    gemini_model: str = GEMINI_MODEL_NAME,
+    ollama_url: str = OLLAMA_URL,
+    ollama_model: str = OLLAMA_MODEL,
+) -> str:
+    """Generates a deterministic DaVinci Resolve clip filename via external prompt template.
 
     Args:
-        storyboard_line (str): The raw, unprocessed line from the storyboard file.
-        scene_index (int): The 1-based index of the scene.
-        characters (dict): The dictionary of cast members to inform the AI.
+        storyboard_line (str): Raw storyboard line.
+        scene_index (int): 1-based scene index.
+        characters (dict): Cast dictionary.
+        prefix (str): Clip prefix (default 'FMP').
+        provider (str): 'gemini' or 'ollama'.
+        gemini_model (str): Vertex AI Gemini model ID.
+        ollama_url (str): Local Ollama server URL.
+        ollama_model (str): Local Ollama model tag.
 
     Returns:
-        str | None: The generated filename as a string, or None if the AI call
-                    fails or returns an invalid format.
+        str | None: Generated '.mp4' filename or None on API failure.
+
+    Raises:
+        FileNotFoundError: If 'gemini_filename_prompt_template.txt' is missing.
     """
-    # Add a small delay to avoid hitting API rate limits when running many scenes.
-    time.sleep(2)
+    fn_template = _load_external_prompt_template(
+        "gemini_filename_prompt_template.txt", "VEO_FILENAME_PROMPT_FILE"
+    )
+    character_keys_str = ", ".join(characters.keys())
+    system_prompt = (
+        fn_template
+        .replace("<<PREFIX>>", prefix)
+        .replace("<<CHARACTER_KEYS>>", character_keys_str)
+    )
+    scene_num_padded = str(scene_index * 10).zfill(3)
+    user_prompt = f"Index: {scene_num_padded} | Line: '{storyboard_line}'"
 
     print("    - Classifying scene for filename generation...")
     try:
-        client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
-        character_keys_str = ", ".join(characters.keys())
+        if provider.lower() == "ollama":
+            resp = requests.post(
+                f"{ollama_url.rstrip('/')}/api/chat",
+                json={
+                    "model": ollama_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "stream": False,
+                    "think": False,
+                    "options": {"temperature": 0.1, "repeat_penalty": 1.15},
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            raw_text = str(resp.json().get("message", {}).get("content", "")).strip()
+        else:
+            time.sleep(2)
+            client = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
+            response = client.models.generate_content(
+                model=gemini_model,
+                contents=user_prompt,
+                config={"temperature": 0.1, "system_instruction": system_prompt},
+            )
+            raw_text = str(response.text).strip()
 
-        system_prompt = f"""You are a film production assistant. Respond ONLY with a filename.
-Format: FMP_XXX_ACTION_CAST.mp4
-Characters: {character_keys_str}
-- Use 3-letter initials (e.g., AEL, THA).
-- Use 'GEN' if no characters are present.
-- MUST end with '.mp4'."""
-
-        scene_num_padded = str(scene_index * 10).zfill(3)
-        user_prompt = f"Index: {scene_num_padded} | Line: '{storyboard_line}'"
-
-        response = client.models.generate_content(
-            model=GEMINI_MODEL_NAME, 
-            contents=f"{system_prompt}\n\n{user_prompt}",
-            config={'temperature': 0.1}
-        )
-        
-        filename = response.text.strip().replace(" ", "_")
-        
-        # --- ROBUSTNESS FIX ---
-        # If the AI forgot the extension, add it.
+        filename = raw_text.splitlines()[0].strip().strip("`\"'").replace(" ", "_")
         if not filename.lower().endswith(".mp4"):
             filename += ".mp4"
-            
-        # Ensure it starts with the exact correct prefix (FMP_ + scene_num_padded + _)
-        expected_prefix = f"FMP_{scene_num_padded}_"
+
+        expected_prefix = f"{prefix}_{scene_num_padded}_"
         if not filename.startswith(expected_prefix):
-            if filename.startswith("FMP_"):
-                # Try to strip out whatever was put in the XXX place (e.g. FMP_CEL_...)
+            if filename.startswith(f"{prefix}_"):
                 parts = filename.split("_", 2)
                 if len(parts) >= 3:
                     filename = expected_prefix + parts[2]
                 else:
-                    filename = expected_prefix + filename[4:]
+                    filename = expected_prefix + filename[len(prefix) + 1:]
             else:
                 filename = expected_prefix + filename
 
@@ -465,10 +603,21 @@ def get_all_scenes(cast_file, storyboard_file, global_cli_ref_image) -> tuple[li
             # Extract character images but DO NOT substitute descriptions yet
             # We want to send the clean, short prompt to Gemini so it doesn't get confused
             final_prompt = scene_data["prompt"]
-            
+
+            # Support section-level cast_file override (ported from dev pipeline)
+            scene_cast_file = scene_data.get("cast_file")
+            if scene_cast_file:
+                if not os.path.isabs(scene_cast_file):
+                    scene_cast_file = os.path.normpath(
+                        os.path.join(os.path.dirname(storyboard_file), scene_cast_file)
+                    )
+                scene_characters = load_cast(scene_cast_file)
+            else:
+                scene_characters = characters
+
             # Map of char_key -> list of its images
             char_images_by_key = {}
-            for char_key, char_info in characters.items():
+            for char_key, char_info in scene_characters.items():
                 placeholder = f"{{{char_key}}}"
                 if placeholder in final_prompt:
                     if char_info["image_paths"]:
@@ -497,7 +646,10 @@ def get_all_scenes(cast_file, storyboard_file, global_cli_ref_image) -> tuple[li
                 "prompt": final_prompt,
                 "storyboard_images": scene_data.get("images", []), # List of images from storyboard line
                 "char_images_by_key": char_images_by_key,         # Grouped images for fair selection
-                "raw_line": scene_data.get("raw_line", "")        # Pass raw line for filename generation
+                "raw_line": scene_data.get("raw_line", ""),        # Pass raw line for filename generation
+                "negative_prompt": scene_data.get("negative_prompt"),
+                "resolved_characters": scene_characters,
+                "storyboard_dir": os.path.dirname(os.path.abspath(storyboard_file)),
             })
             if qr_code_image_path: all_scenes[-1]["qr_code_image"] = qr_code_image_path # Add QR image to scene data
             counter += 1
@@ -506,27 +658,27 @@ def get_all_scenes(cast_file, storyboard_file, global_cli_ref_image) -> tuple[li
     for scene in all_scenes:
         effective_images = []
 
-        # 1. Storyboard line images (highest precedence for location/backdrop)
+        # 1. Storyboard line images (highest precedence for explicit scene location/backdrop)
         if scene["storyboard_images"]:
             effective_images.extend(scene["storyboard_images"])
-            
+
         # 2. QR Code image (if generated)
         if scene.get("qr_code_image"):
             effective_images.append(scene["qr_code_image"])
-            
-        # 2. Character images (FAIR SELECTION)
-        # We want to ensure that if there are multiple characters, at least one image 
-        # from each is included before we start doubling up.
+
+        # 3. Character images (FAIR SELECTION in storyboard appearance order)
         if scene["char_images_by_key"]:
-            char_keys = sorted(scene["char_images_by_key"].keys())
-            
-            # First pass: one image from each character
+            char_keys = sorted(
+                scene["char_images_by_key"].keys(),
+                key=lambda k: scene["prompt"].find(f"{{{k}}}") if f"{{{k}}}" in scene["prompt"] else 999999,
+            )
+
+            # First pass: one image from each character in order of appearance
             for key in char_keys:
                 if scene["char_images_by_key"][key]:
                     effective_images.append(scene["char_images_by_key"][key][0])
-            
-            # Second pass: fill remaining slots (if any) with additional images
-            # Veo 3.1 limit is 3, so we probably only have 0-1 slots left.
+
+            # Second pass: fill remaining slots (up to Veo 3.1's 3-image limit)
             if len(effective_images) < 3:
                 for key in char_keys:
                     for extra_img in scene["char_images_by_key"][key][1:]:
@@ -558,13 +710,14 @@ def get_all_scenes(cast_file, storyboard_file, global_cli_ref_image) -> tuple[li
     
     return all_scenes, characters
 
-def upload_to_gcs_and_get_uri(local_path: str, gcs_bucket_name: str, destination_folder: str = "reference_images") -> str:
+def upload_to_gcs_and_get_uri(local_path: str, gcs_bucket_name: str, destination_folder: str = "reference_images", blob_filename: str = None) -> str:
     """Uploads a local file to GCS if it doesn't already exist and returns its GCS URI.
 
     Args:
         local_path (str): The path to the local file to upload.
         gcs_bucket_name (str): The name of the target GCS bucket.
         destination_folder (str): The subfolder within the bucket to upload to.
+        blob_filename (str | None): Optional target filename in GCS (defaults to basename of local_path).
 
     Returns:
         str: The `gs://` URI of the file in GCS.
@@ -573,7 +726,7 @@ def upload_to_gcs_and_get_uri(local_path: str, gcs_bucket_name: str, destination
         storage_client = storage.Client(project=PROJECT_ID)
         bucket = storage_client.bucket(gcs_bucket_name)
         
-        filename = os.path.basename(local_path)
+        filename = blob_filename or os.path.basename(local_path)
         destination_blob_name = f"{destination_folder}/{filename}"
         blob = bucket.blob(destination_blob_name)
 
@@ -594,6 +747,40 @@ def upload_to_gcs_and_get_uri(local_path: str, gcs_bucket_name: str, destination
     except Exception as e:
         print(f"      - ❌ Failed to upload '{os.path.basename(local_path)}' to GCS. Hint: Ensure you have 'Storage Object Creator' permissions on the bucket.")
         raise e
+
+def resolve_local_path(path_str: str, base_dir: str = None) -> str:
+    """Resolves relative image paths and cross-platform Windows/WSL drive mounts dynamically.
+
+    Args:
+        path_str (str): Raw image path from `cast.md` or `storyboard.md`.
+        base_dir (str | None): Optional base directory (e.g., storyboard directory) for relative paths.
+
+    Returns:
+        str: Normalized local filesystem path.
+    """
+    if not path_str:
+        return path_str
+    normalized = path_str.replace("\\", "/")
+    if os.name == "nt":
+        wsl_match = re.match(r"^/mnt/([a-zA-Z])/(.*)$", normalized)
+        if wsl_match:
+            drive, rest = wsl_match.group(1).upper(), wsl_match.group(2)
+            return os.path.normpath(f"{drive}:/{rest}")
+    else:
+        win_match = re.match(r"^([a-zA-Z]):/(.*)$", normalized)
+        if win_match:
+            drive, rest = win_match.group(1).lower(), win_match.group(2)
+            wsl_candidate = f"/mnt/{drive}/{rest}"
+            if os.path.exists(wsl_candidate):
+                return wsl_candidate
+
+    if not os.path.isabs(path_str) and not re.match(r"^[a-zA-Z]:", normalized):
+        anchor = base_dir or os.getcwd()
+        candidate = os.path.normpath(os.path.join(anchor, path_str))
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.normpath(path_str)
+
 
 def _prepare_image_for_api(img_path: str, gcs_bucket_name: str) -> types.Image:
     """Prepares a single image (local or URL) for the Veo API.
@@ -630,17 +817,19 @@ def _prepare_image_for_api(img_path: str, gcs_bucket_name: str) -> types.Image:
                 raise ValueError(f"URL did not point to a direct image. Content-Type was '{content_type}'. Please use a direct link to a JPG/PNG file.")
             return types.Image(image_bytes=response.content, mime_type=content_type)
     else:
+        img_path = resolve_local_path(img_path)
         if not os.path.exists(img_path):
             raise FileNotFoundError(f"Reference image not found at: {img_path}")
 
         print(f"      - Resizing local image '{os.path.basename(img_path)}' to 1280x720...")
         
-        # Create a temporary file path for the resized image.
-        # This avoids modifying the original file and works with the existing upload function.
+        # Create a thread-safe unique temporary file path for the resized image while keeping
+        # a deterministic GCS destination filename ('{base}_resized_720p.jpg').
+        import uuid
         temp_dir = tempfile.gettempdir()
         base, _ = os.path.splitext(os.path.basename(img_path))
         resized_filename = f"{base}_resized_720p.jpg"
-        temp_resized_path = os.path.join(temp_dir, resized_filename)
+        temp_resized_path = os.path.join(temp_dir, f"{base}_{uuid.uuid4().hex[:8]}_resized_720p.jpg")
 
         with Image.open(img_path) as img:
             # Resize to match the 720p output resolution
@@ -653,8 +842,10 @@ def _prepare_image_for_api(img_path: str, gcs_bucket_name: str) -> types.Image:
             img_resized.save(temp_resized_path, "JPEG", quality=95)
 
         try:
-            # Upload the resized temporary file. The GCS object will be named '..._resized_720p.jpg'
-            gcs_uri = upload_to_gcs_and_get_uri(temp_resized_path, gcs_bucket_name)
+            # Upload the resized temporary file under deterministic GCS blob name '..._resized_720p.jpg'
+            gcs_uri = upload_to_gcs_and_get_uri(
+                temp_resized_path, gcs_bucket_name, blob_filename=resized_filename
+            )
             
             # The API needs the mime type even with a GCS URI. Since we saved as JPEG, we know the type.
             return types.Image(gcs_uri=gcs_uri, mime_type="image/jpeg")
@@ -663,7 +854,7 @@ def _prepare_image_for_api(img_path: str, gcs_bucket_name: str) -> types.Image:
             if os.path.exists(temp_resized_path):
                 os.remove(temp_resized_path)
 
-def generate_scene_with_veo(prompt: str, duration_seconds: int = 8, reference_image_paths: list = None, generate_audio: bool = False) -> bytes:
+def generate_scene_with_veo(prompt: str, duration_seconds: int = 8, reference_image_paths: list = None, generate_audio: bool = False, negative_prompt: str = None) -> bytes:
     """Generates a single video scene using the Veo model on Vertex AI.
 
     This function handles the entire lifecycle of a single video generation request:
@@ -701,6 +892,14 @@ def generate_scene_with_veo(prompt: str, duration_seconds: int = 8, reference_im
     print("    - Configuring video generation request...")
     print(f"      - Duration: {duration_seconds}s")
     
+    default_negative_prompt = (
+        "montage, split screen, glitch, transition, cuts, internal cuts, cross-fades, dissolves, "
+        "morphing, scene changes, fade to black, duplicate people, twins, cloned characters, "
+        "oversized ears, giant ears, protruding ears, artifacts on frame edge, border, warping, "
+        "low fidelity, blurry, text, watermark, animation, cartoon, drawing, illustration, anime"
+    )
+    final_negative_prompt = negative_prompt if negative_prompt is not None else default_negative_prompt
+
     # These are the ONLY supported configuration keys for Veo 3.1 in the current SDK
     config = types.GenerateVideosConfig(
         duration_seconds=duration_seconds,
@@ -711,8 +910,8 @@ def generate_scene_with_veo(prompt: str, duration_seconds: int = 8, reference_im
         number_of_videos=1,
         # THE 'RESTRICTION' LEVERS:
         person_generation="allow_adult",
-        # Strict negative prompt to prevent internal edits
-        negative_prompt="montage, split screen, glitch, transition, cuts, internal cuts, cross-fades, dissolves, morphing, scene changes, fade to black, oversized ears, giant ears, protruding ears, artifacts on frame edge, border, warping, low fidelity, blurry, text, watermark,animaion, cartoon, drawing, illustration,anema",
+        # Strict negative prompt to prevent internal edits and character cloning
+        negative_prompt=final_negative_prompt,
     )
     generation_kwargs["config"] = config
 
@@ -793,46 +992,42 @@ def generate_scene_with_veo(prompt: str, duration_seconds: int = 8, reference_im
         raise RuntimeError("Video generation completed but returned no content (likely blocked).")
 
     print(f"    - Video generated at: {gcs_uri}")
-    print("    - Downloading video from Cloud Storage...")
+    print("    - Downloading video from Cloud Storage via GCS SDK...")
 
-    # Detect OS and find gcloud executable
-    current_os = platform.system()
-    gcloud_exec = shutil.which("gcloud")
-    if not gcloud_exec:
-        gcloud_exec = "gcloud" # Fallback to system PATH lookup
-    
-    print(f"      - Detected OS: {current_os}")
+    parsed_gcs = urlparse(gcs_uri)
+    if parsed_gcs.scheme == "gs" and parsed_gcs.netloc:
+        storage_client = storage.Client(project=PROJECT_ID)
+        bucket = storage_client.bucket(parsed_gcs.netloc)
+        blob = bucket.blob(parsed_gcs.path.lstrip("/"))
+        final_bytes = blob.download_as_bytes()
+        return final_bytes
 
-    # 4. Download using gcloud
+    # Fallback to gcloud CLI only for non-standard URIs
+    gcloud_exec = shutil.which("gcloud") or "gcloud"
     import uuid
-    local_filename = f"temp_download_{uuid.uuid4().hex}.mp4" 
+    local_filename = f"temp_download_{uuid.uuid4().hex}.mp4"
     try:
         subprocess.run(
             [gcloud_exec, "storage", "cp", gcs_uri, local_filename],
             check=True,
-            shell=True if os.name == 'nt' else False 
+            shell=True if os.name == "nt" else False,
         )
+        with open(local_filename, "rb") as f:
+            return f.read()
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"Failed to download file from GCS: {e}")
-
-    # Read the downloaded file into bytes
-    with open(local_filename, "rb") as f:
-        final_bytes = f.read()
-    
-    # Cleanup temp file
-    if os.path.exists(local_filename):
-        try:
-            os.remove(local_filename)
-        except OSError as e:
-            print(f"      - Warning: Could not remove temp file {local_filename}: {e}")
-
-    return final_bytes
+    finally:
+        if os.path.exists(local_filename):
+            try:
+                os.remove(local_filename)
+            except OSError:
+                pass
 
 def test_gemini_connection():
     """Tests the connection to the Gemini API and exits on failure."""
-    print("Testing Gemini API connection...")
+    print(f"Testing Gemini API connection ('{GEMINI_MODEL_NAME}' @ location='{GEMINI_LOCATION}')...")
     try:
-        client = genai.Client(vertexai=True, project=PROJECT_ID, location=LOCATION)
+        client = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
         response = client.models.generate_content(
             model=GEMINI_MODEL_NAME,
             contents="test",
@@ -859,7 +1054,8 @@ def main():
         None
     """
     # --- 1. Argument Parsing ---
-    parser = argparse.ArgumentParser(description="Generate a video scene using the Veo API (V3 - With Reference Image).")
+    global VEO_MODEL_NAME, GEMINI_MODEL_NAME, GEMINI_LOCATION
+    parser = argparse.ArgumentParser(description="Generate Veo 3.1 video scenes (v4.1 - Causal Lexical Steering).")
     parser.add_argument("--scene-number", type=str, help="The specific scene number to generate (optional).")
     parser.add_argument("--run-all", action="store_true", help="Run all scenes sequentially.")
     parser.add_argument("--list-scenes", action="store_true", help="List all scenes and exit.")
@@ -870,10 +1066,22 @@ def main():
     parser.add_argument("--reference-image", type=str, help="Path to a reference image to use for the generation.")
     parser.add_argument("--storyboard", type=str, default=STORYBOARD_FILE, help="Path to the storyboard markdown file.")
     parser.add_argument("--cast", type=str, default=CAST_FILE, help="Path to the cast markdown file.")
-    parser.add_argument("--output-dir", type=str, default="rendered_clips", help="Directory to save the rendered video clips.")
+    parser.add_argument("--output-dir", type=str, default=os.environ.get("OUTPUT_DIR", "rendered_clips"), help="Directory to save the rendered video clips (defaults to OUTPUT_DIR env var or 'rendered_clips').")
+    parser.add_argument("--veo-model", type=str, default=VEO_MODEL_NAME, help="Vertex AI Veo 3.1 GA model ID (e.g., veo-3.1-fast-generate-001, veo-3.1-generate-001, veo-3.1-lite-generate-001).")
+    parser.add_argument("--gemini-model", type=str, default=GEMINI_MODEL_NAME, help="Vertex AI Gemini GA model ID (default: gemini-4-neon).")
+    parser.add_argument("--gemini-location", type=str, default=GEMINI_LOCATION, help="Vertex AI endpoint location for Gemini prompt steering (default: global).")
+    parser.add_argument("--prompt-provider", type=str, choices=["gemini", "ollama"], default=PROMPT_PROVIDER, help="Prompt-steering LLM backend ('gemini' or local 'ollama').")
+    parser.add_argument("--ollama-url", type=str, default=OLLAMA_URL, help="Local Ollama base URL when --prompt-provider=ollama (default: http://localhost:11434).")
+    parser.add_argument("--ollama-model", type=str, default=OLLAMA_MODEL, help="Local Ollama model tag when --prompt-provider=ollama (default: gemma4:26b).")
+    parser.add_argument("--filename-prefix", "--prefix", dest="filename_prefix", type=str, default=FILENAME_PREFIX, help="DaVinci Resolve clip filename prefix (default: PROJECT_PREFIX / FILENAME_PREFIX or 'FMP').")
     args = parser.parse_args()
 
-    test_gemini_connection()
+    VEO_MODEL_NAME = args.veo_model
+    GEMINI_MODEL_NAME = args.gemini_model
+    GEMINI_LOCATION = args.gemini_location
+
+    if not args.list_scenes and args.prompt_provider == "gemini":
+        test_gemini_connection()
 
     # Read the full storyboard context for the Gemini Predictive Model
     full_story_context = ""
@@ -930,10 +1138,6 @@ def main():
     # We maintain a robust loop that iterates through scene IDs, but we dynamically reload the files 
     # and find the target scene_data inside the loop so live edits to story.md and cast.md take effect immediately.
     
-    # Get the static list of scene IDs we need to process to control the loop.
-    if args.list_scenes or not hasattr(args, 'scenes_to_run'):
-        scenes_to_run = all_scenes
-    
     scene_ids_to_run = [s["id"] for s in scenes_to_run]
     print(f"--- Processing {len(scene_ids_to_run)} scenes ---")
     
@@ -966,9 +1170,9 @@ def main():
             if os.path.exists(args.storyboard):
                 full_story_context = "".join(_load_text_file_robustly(args.storyboard))
             
-            # Use the live_characters dict to build a clean cast context for Gemini
-            # This is more robust than reloading the file and ensures cleaned descriptions are used.
-            cast_context = {k: v["description"] for k, v in live_characters.items()}
+            # Use scene-scoped resolved_characters (supports section-level cast_file: overrides)
+            scene_characters = scene_data.get("resolved_characters", live_characters)
+            cast_context = {k: v["description"] for k, v in scene_characters.items()}
 
             # --- b. Robust File Existence Check ---
             # Checks for existing files using a pattern to avoid re-rendering if the AI name changes slightly.
@@ -976,7 +1180,7 @@ def main():
                 scene_num_padded = str(int(scene_id) * 10).zfill(3)
                 
                 # Check for new AI-named files using a pattern
-                ai_pattern = os.path.join(args.output_dir, f"FMP_{scene_num_padded}_*.mp4")
+                ai_pattern = os.path.join(args.output_dir, f"{args.filename_prefix}_{scene_num_padded}_*.mp4")
                 existing_ai_files = glob.glob(ai_pattern)
 
                 # Check for old slug-based files
@@ -999,7 +1203,16 @@ def main():
             ref_images = scene_data["effective_images"]
             raw_line = scene_data["raw_line"]
 
-            ai_filename = generate_scene_filename(raw_line, int(scene_id), live_characters)
+            ai_filename = generate_scene_filename(
+                raw_line,
+                int(scene_id),
+                scene_characters,
+                prefix=args.filename_prefix,
+                provider=args.prompt_provider,
+                gemini_model=args.gemini_model,
+                ollama_url=args.ollama_url,
+                ollama_model=args.ollama_model,
+            )
             
             if ai_filename:
                 output_filename = os.path.join(args.output_dir, ai_filename)
@@ -1010,15 +1223,19 @@ def main():
                 
             print(f"\n🎬 Generating Scene {scene_id}...")
             print(f"    - Original Prompt: \"{prompt}\"")
-            prompt = improve_prompt_with_gemini(prompt, full_story_context, cast_context)
+            prompt = improve_prompt_with_gemini(
+                prompt,
+                full_story_context,
+                cast_context,
+                provider=args.prompt_provider,
+                gemini_model=args.gemini_model,
+                ollama_url=args.ollama_url,
+                ollama_model=args.ollama_model,
+            )
             
-            # Post-Gemini placeholder replacement:
-            # Gemini might use the {CHARACTER_DESC} placeholders in its output because
-            # it sees them in the story.md context. We must substitute them again.
-            for char_key, char_info in live_characters.items():
-                placeholder = f"{{{char_key}}}"
-                if placeholder in prompt:
-                    prompt = prompt.replace(placeholder, char_info["description"])
+            # Post-LLM placeholder replacement (single full expansion + definite back-references
+            # on any 2nd+ mention so Veo never spawns cloned duplicate characters):
+            prompt = expand_character_placeholders_once(prompt, scene_characters)
 
             if ref_images:
                 print(f"    - Reference Images: {', '.join([os.path.basename(img) for img in ref_images])}")
@@ -1031,7 +1248,8 @@ def main():
                     prompt,
                     duration_seconds=args.duration,
                     reference_image_paths=ref_images,
-                    generate_audio=args.generate_audio
+                    generate_audio=args.generate_audio,
+                    negative_prompt=scene_data.get("negative_prompt"),
                 )
             except RuntimeError as e:
                 # Gracefully handle safety filter blocks without crashing the whole script.

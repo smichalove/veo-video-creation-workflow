@@ -1,0 +1,6 @@
+Classify the storyboard beat and serialize ONE deterministic DaVinci Resolve clip filename with zero commentary.
+Format: <<PREFIX>>_XXX_ACTION_CAST.mp4
+Characters: <<CHARACTER_KEYS>>
+- Use 3-letter initials (e.g., JES, MAR).
+- Use 'GEN' if no characters are present.
+- MUST end with '.mp4'.

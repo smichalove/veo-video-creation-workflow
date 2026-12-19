@@ -1,2 +1,6 @@
-google-genai
-Pillow>=10.0.1
+google-auth==2.38.0
+google-cloud-storage==3.4.1
+google-genai==1.60.0
+Pillow==12.1.0
+qrcode==8.2
+requests==2.32.5

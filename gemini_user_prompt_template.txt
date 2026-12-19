@@ -1,0 +1,14 @@
+Block, frame, and expand the target storyboard beat below into one continuous, silent, ungraded 4K 8s linear raw camera-plate specification preserving every {CHARACTER_KEY} placeholder verbatim:
+
+NARRATIVE ARC CONTINUITY:
+===
+<<STORY_CONTEXT>>
+===
+
+ACTIVE CAST PHYSIOGNOMY & WARDROBE CONSTRAINTS:
+===
+<<CAST_CONTEXT>>
+===
+
+TARGET STORYBOARD BEAT:
+<<SCENE_PROMPT>>
